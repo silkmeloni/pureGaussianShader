@@ -24,6 +24,8 @@ from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 import time
+from utils.loss_utils import ssim
+from lpipsPyTorch import lpips
 try:
     from torch.utils.tensorboard import SummaryWriter
     TENSORBOARD_FOUND = True
@@ -162,7 +164,9 @@ def prepare_output_and_logger(args):
         print("Tensorboard not available: not logging progress")
     return tb_writer
 
-def training_report(tb_writer, iteration, Ll1, loss, losses_extra, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
+
+def training_report(tb_writer, iteration, Ll1, loss, losses_extra, l1_loss, elapsed, testing_iterations, scene: Scene,
+                    renderFunc, renderArgs):
     if tb_writer:
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
@@ -173,53 +177,163 @@ def training_report(tb_writer, iteration, Ll1, loss, losses_extra, l1_loss, elap
     # Report test and samples of training set
     if iteration in testing_iterations:
         torch.cuda.empty_cache()
-        validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()}, 
-                              {'name': 'train', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
+        validation_configs = ({'name': 'test', 'cameras': scene.getTestCameras()},
+                              {'name': 'train',
+                               'cameras': [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in
+                                           range(5, 30, 5)]})
 
-        for config in validation_configs:
-            if config['cameras'] and len(config['cameras']) > 0:
-                images = torch.tensor([], device="cuda")
-                gts = torch.tensor([], device="cuda")
-                for idx, viewpoint in enumerate(config['cameras']):
-                    render_pkg = renderFunc(viewpoint, scene.gaussians, *renderArgs)
-                    image = torch.clamp(render_pkg["render"], 0.0, 1.0)
-                    gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
-                    images = torch.cat((images, image.unsqueeze(0)), dim=0)
-                    gts = torch.cat((gts, gt_image.unsqueeze(0)), dim=0)
-                    if tb_writer and (idx < 5):
-                        tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
-                        if iteration == testing_iterations[0]:
-                            tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
-                        for k in render_pkg.keys():
-                            if render_pkg[k].dim()<3 or k=="render" or k=="delta_normal_norm":
-                                continue
-                            if k == "depth":
-                                image_k = apply_depth_colormap(-render_pkg[k][0][...,None])
-                                image_k = image_k.permute(2,0,1)
-                            elif k == "alpha":
-                                image_k = apply_depth_colormap(render_pkg[k][0][...,None], min=0., max=1.)
-                                image_k = image_k.permute(2,0,1)
-                            else:
-                                if "normal" in k:
-                                    render_pkg[k] = 0.5 + (0.5*render_pkg[k]) # (-1, 1) -> (0, 1)
-                                image_k = torch.clamp(render_pkg[k], 0.0, 1.0)
-                            tb_writer.add_images(config['name'] + "_view_{}/{}".format(viewpoint.image_name, k), image_k[None], global_step=iteration)
-                        
-                        if renderArgs[0].brdf:
-                            lighting = render_lighting(scene.gaussians, resolution=(512, 1024))
-                            if tb_writer:
-                                tb_writer.add_images(config['name'] + "/lighting", lighting[None], global_step=iteration)
-                l1_test = l1_loss(images, gts)
-                psnr_test = psnr(images, gts).mean()  
-                print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
-                if tb_writer:
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
-                    tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+        # [新增] 在循环外加载 LPIPS 模型和 SSIM，避免重复实例化
+        lpips_model = None
+        try:
+            from lpipsPyTorch import LPIPS
+            lpips_model = LPIPS(net_type='vgg').to("cuda")
+        except Exception as e:
+            print(f"Failed to load LPIPS model: {e}")
+
+        from utils.loss_utils import ssim  # 确保引入 ssim
+
+        # 评估过程不需要计算梯度，进一步节省显存
+        with torch.no_grad():
+            for config in validation_configs:
+                if config['cameras'] and len(config['cameras']) > 0:
+                    l1_test = 0.0
+                    psnr_test = 0.0
+                    ssim_test = 0.0  # [新增] 初始化
+                    lpips_test = 0.0  # [新增] 初始化
+
+                    # 取消了原来极度消耗显存的 images/gts 拼接 (torch.cat)
+                    for idx, viewpoint in enumerate(config['cameras']):
+                        render_pkg = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+                        image = torch.clamp(render_pkg["render"], 0.0, 1.0)
+                        gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
+
+                        # [修改] 改为单图计算后累加，极其节省显存
+                        l1_test += l1_loss(image, gt_image).mean().double()
+                        psnr_test += psnr(image, gt_image).mean().double()
+                        ssim_test += ssim(image, gt_image).mean().double()
+                        if lpips_model is not None:
+                            # lpips 模型通常需要 batch 维度，因此使用 unsqueeze(0)
+                            lpips_test += lpips_model(image.unsqueeze(0), gt_image.unsqueeze(0)).item()
+
+                        if tb_writer and (idx < 5):
+                            tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name),
+                                                 image[None], global_step=iteration)
+                            if iteration == testing_iterations[0]:
+                                tb_writer.add_images(
+                                    config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name),
+                                    gt_image[None], global_step=iteration)
+                            for k in render_pkg.keys():
+                                if render_pkg[k].dim() < 3 or k == "render" or k == "delta_normal_norm":
+                                    continue
+                                if k == "depth":
+                                    image_k = apply_depth_colormap(-render_pkg[k][0][..., None])
+                                    image_k = image_k.permute(2, 0, 1)
+                                elif k == "alpha":
+                                    image_k = apply_depth_colormap(render_pkg[k][0][..., None], min=0., max=1.)
+                                    image_k = image_k.permute(2, 0, 1)
+                                else:
+                                    if "normal" in k:
+                                        render_pkg[k] = 0.5 + (0.5 * render_pkg[k])  # (-1, 1) -> (0, 1)
+                                    image_k = torch.clamp(render_pkg[k], 0.0, 1.0)
+                                tb_writer.add_images(config['name'] + "_view_{}/{}".format(viewpoint.image_name, k),
+                                                     image_k[None], global_step=iteration)
+
+                            if renderArgs[0].brdf:
+                                lighting = render_lighting(scene.gaussians, resolution=(512, 1024))
+                                if tb_writer:
+                                    tb_writer.add_images(config['name'] + "/lighting", lighting[None],
+                                                         global_step=iteration)
+
+                    # [修改] 循环结束后，除以相机总数，求得整个数据集的平均值
+                    num_cams = len(config['cameras'])
+                    l1_test /= num_cams
+                    psnr_test /= num_cams
+                    ssim_test /= num_cams
+                    if lpips_model is not None:
+                        lpips_test /= num_cams
+
+                    # [修改] 打印新增的指标
+                    print("\n[ITER {}] Evaluating {}: L1 {:.4f} PSNR {:.4f} SSIM {:.4f} LPIPS {:.4f}".format(
+                        iteration, config['name'], l1_test, psnr_test, ssim_test, lpips_test))
+
+                    if tb_writer:
+                        tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+                        tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+                        tb_writer.add_scalar(config['name'] + '/loss_viewpoint - ssim', ssim_test, iteration)
+                        if lpips_model is not None:
+                            tb_writer.add_scalar(config['name'] + '/loss_viewpoint - lpips', lpips_test, iteration)
 
         if tb_writer:
             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+
+        # [新增] 测试结束后卸载模型，归还显存给正常的训练过程
+        if lpips_model is not None:
+            del lpips_model
         torch.cuda.empty_cache()
+# def training_report(tb_writer, iteration, Ll1, loss, losses_extra, l1_loss, elapsed, testing_iterations, scene : Scene, renderFunc, renderArgs):
+#     if tb_writer:
+#         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
+#         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
+#         tb_writer.add_scalar('iter_time', elapsed, iteration)
+#         for k in losses_extra.keys():
+#             tb_writer.add_scalar(f'train_loss_patches/{k}_loss', losses_extra[k].item(), iteration)
+#
+#     # Report test and samples of training set
+#     if iteration in testing_iterations:
+#         torch.cuda.empty_cache()
+#         validation_configs = ({'name': 'test', 'cameras' : scene.getTestCameras()},
+#                               {'name': 'train', 'cameras' : [scene.getTrainCameras()[idx % len(scene.getTrainCameras())] for idx in range(5, 30, 5)]})
+#
+#         for config in validation_configs:
+#             if config['cameras'] and len(config['cameras']) > 0:
+#                 l1_test = 0.0
+#                 psnr_test = 0.0
+#                 ssim_test = 0.0  # [新增] 初始化 ssim_test
+#                 lpips_test = 0.0  # [新增] 初始化 lpips_test
+#
+#                 images = torch.tensor([], device="cuda")
+#                 gts = torch.tensor([], device="cuda")
+#                 for idx, viewpoint in enumerate(config['cameras']):
+#                     render_pkg = renderFunc(viewpoint, scene.gaussians, *renderArgs)
+#                     image = torch.clamp(render_pkg["render"], 0.0, 1.0)
+#                     gt_image = torch.clamp(viewpoint.original_image.to("cuda"), 0.0, 1.0)
+#                     images = torch.cat((images, image.unsqueeze(0)), dim=0)
+#                     gts = torch.cat((gts, gt_image.unsqueeze(0)), dim=0)
+#                     if tb_writer and (idx < 5):
+#                         tb_writer.add_images(config['name'] + "_view_{}/render".format(viewpoint.image_name), image[None], global_step=iteration)
+#                         if iteration == testing_iterations[0]:
+#                             tb_writer.add_images(config['name'] + "_view_{}/ground_truth".format(viewpoint.image_name), gt_image[None], global_step=iteration)
+#                         for k in render_pkg.keys():
+#                             if render_pkg[k].dim()<3 or k=="render" or k=="delta_normal_norm":
+#                                 continue
+#                             if k == "depth":
+#                                 image_k = apply_depth_colormap(-render_pkg[k][0][...,None])
+#                                 image_k = image_k.permute(2,0,1)
+#                             elif k == "alpha":
+#                                 image_k = apply_depth_colormap(render_pkg[k][0][...,None], min=0., max=1.)
+#                                 image_k = image_k.permute(2,0,1)
+#                             else:
+#                                 if "normal" in k:
+#                                     render_pkg[k] = 0.5 + (0.5*render_pkg[k]) # (-1, 1) -> (0, 1)
+#                                 image_k = torch.clamp(render_pkg[k], 0.0, 1.0)
+#                             tb_writer.add_images(config['name'] + "_view_{}/{}".format(viewpoint.image_name, k), image_k[None], global_step=iteration)
+#
+#                         if renderArgs[0].brdf:
+#                             lighting = render_lighting(scene.gaussians, resolution=(512, 1024))
+#                             if tb_writer:
+#                                 tb_writer.add_images(config['name'] + "/lighting", lighting[None], global_step=iteration)
+#                 l1_test = l1_loss(images, gts)
+#                 psnr_test = psnr(images, gts).mean()
+#                 print("\n[ITER {}] Evaluating {}: L1 {} PSNR {}".format(iteration, config['name'], l1_test, psnr_test))
+#                 if tb_writer:
+#                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - l1_loss', l1_test, iteration)
+#                     tb_writer.add_scalar(config['name'] + '/loss_viewpoint - psnr', psnr_test, iteration)
+#
+#         if tb_writer:
+#             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
+#             tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
+#         torch.cuda.empty_cache()
 
 if __name__ == "__main__":
     # Set up command line argument parser
